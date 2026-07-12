@@ -1,0 +1,265 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: factory-vision-postgres
+    environment:
+      POSTGRES_USER: vision
+      POSTGRES_PASSWORD: vision
+      POSTGRES_DB: vision
+      TZ: UTC
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vision -d vision"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: factory-vision-mosquitto
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    restart: unless-stopped
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: factory-vision-nats
+    command: ["-js", "-sd", "/data"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: factory-vision-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      TZ: UTC
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  backend-base:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: factory-vision-backend:local
+    profiles: ["build-only"]
+
+  db-init:
+    image: factory-vision-backend:local
+    container_name: factory-vision-db-init
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "db_init.py"]
+    environment:
+      POSTGRES_DSN: postgresql://vision:vision@postgres:5432/vision
+      TZ: UTC
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  upload-api:
+    image: factory-vision-backend:local
+    container_name: factory-vision-upload-api
+    command: ["uvicorn", "upload_api:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: frames
+      PUBLIC_UPLOAD_BASE_URL: http://127.0.0.1:8003
+      CORS_ORIGINS: https://localhost:8443,http://localhost:8001,http://127.0.0.1:8001
+      UPLOAD_API_TOKEN: ${UPLOAD_API_TOKEN:-}
+      TZ: UTC
+    ports:
+      - "8003:8003"
+    depends_on:
+      - minio
+    restart: unless-stopped
+
+  mqtt-bridge:
+    image: factory-vision-backend:local
+    container_name: factory-vision-mqtt-bridge
+    command: ["python", "mqtt_bridge.py"]
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      NATS_URL: nats://nats:4222
+      TZ: UTC
+    depends_on:
+      - mosquitto
+      - nats
+    restart: unless-stopped
+
+  consumer-worker:
+    image: factory-vision-backend:local
+    container_name: factory-vision-consumer-worker
+    command: ["python", "consumer_worker.py"]
+    environment:
+      POSTGRES_DSN: postgresql://vision:vision@postgres:5432/vision
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      NATS_URL: nats://nats:4222
+      TZ: UTC
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      mosquitto:
+        condition: service_started
+      nats:
+        condition: service_started
+    restart: unless-stopped
+
+  dashboard-api:
+    image: factory-vision-backend:local
+    container_name: factory-vision-dashboard-api
+    command: ["uvicorn", "dashboard_api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      POSTGRES_DSN: postgresql://vision:vision@postgres:5432/vision
+      NATS_URL: nats://nats:4222
+      PUBLIC_UPLOAD_BASE_URL: ""
+      CORS_ORIGINS: https://localhost:8443,http://localhost:8001,http://127.0.0.1:8001
+      DASHBOARD_API_TOKEN: ${DASHBOARD_API_TOKEN:-}
+      TZ: UTC
+    ports:
+      - "8000:8000"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  yolo-edge:
+    build:
+      context: ./edge-yolo
+      dockerfile: Dockerfile
+    image: factory-vision-yolo-edge:local
+    container_name: factory-vision-yolo-edge
+    ports:
+      - "8002:8002"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8002
+      SITE_ID: demo
+      LINE_ID: line-001
+      DEVICE_ID: edge-cam-001
+      VIDEO_SOURCE: /app/video/videoplayback.mp4
+      YOLO_MODEL: /app/models/yolov8n-opset19.onnx
+      CONFIDENCE_THRESHOLD: 0.45
+      DETECTION_MIN_CONFIDENCE: 0.25
+      DETECT_CLASSES: car,truck
+      INFER_EVERY_N: 6
+      STREAM_FPS: 10
+      EDGE_DATA_DIR: /data
+      EDGE_CLEAN_START: "true"
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+      UPLOAD_URL: http://upload-api:8003/snapshots
+      CORS_ORIGINS: https://localhost:8443,http://localhost:8001,http://127.0.0.1:8001
+      UPLOAD_API_TOKEN: ${UPLOAD_API_TOKEN:-}
+      TZ: UTC
+    volumes:
+      - ./video:/app/video:ro
+      - ./models:/app/models:ro
+      - edge-data:/data
+    depends_on:
+      - mosquitto
+      - upload-api
+    restart: unless-stopped
+
+  factory-vision-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: factory-vision-ui:local
+    container_name: factory-vision-ui
+    ports:
+      - "8001:8001"
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: 8001
+      NEXT_PUBLIC_DEVICE_ID: edge-cam-001
+      YOLO_EDGE_URL: http://yolo-edge:8002
+      DASHBOARD_API_URL: http://dashboard-api:8000
+      UPLOAD_API_URL: http://upload-api:8003
+      TZ: UTC
+    depends_on:
+      - yolo-edge
+      - dashboard-api
+      - upload-api
+    restart: unless-stopped
+
+  tls-proxy:
+    image: caddy:2-alpine
+    container_name: factory-vision-tls-proxy
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - factory-vision-ui
+      - dashboard-api
+      - upload-api
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: factory-vision-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - dashboard-api
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: factory-vision-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_SECURITY_ALLOW_EMBEDDING: "false"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/factory-vision-overview.json
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  edge-data:
+  minio-data:
+  caddy-data:
+  caddy-config:
+  prometheus-data:
+  grafana-data:

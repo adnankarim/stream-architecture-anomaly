@@ -1,0 +1,15 @@
+.agents
+.codex
+.git
+edge-yolo
+models
+UIs
+node_modules
+dist
+.next
+__pycache__
+*.pyc
+server.log
+server.err
+npm-debug.log
+.DS_Store

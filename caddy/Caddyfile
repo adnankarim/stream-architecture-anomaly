@@ -1,0 +1,24 @@
+{
+  auto_https disable_redirects
+}
+
+https://localhost:8443 {
+  tls internal
+  encode zstd gzip
+
+  header {
+    Strict-Transport-Security "max-age=31536000"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "no-referrer"
+    Permissions-Policy "camera=(), microphone=(), geolocation=()"
+  }
+
+  @ws path /ws/*
+  reverse_proxy @ws dashboard-api:8000
+
+  @snapshots path /snapshots/*
+  reverse_proxy @snapshots upload-api:8003
+
+  reverse_proxy factory-vision-ui:8001
+}
