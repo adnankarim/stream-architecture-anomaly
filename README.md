@@ -8,48 +8,56 @@ Domain adaptation note: this implementation uses a vehicle-oriented video/model 
 
 ```mermaid
 flowchart LR
-  browser["Operator browser"]
-  caddy["Caddy TLS proxy<br/>https://localhost:8443"]
-  ui["Next.js / React UI<br/>live feed, alerts, health, settings"]
+  browser[Operator Browser]
+  caddy[Caddy TLS Proxy]
+  ui[Next.js React UI]
 
-  subgraph edge["Jetson simulation"]
-    video["Video source<br/>./video/videoplayback.mp4"]
-    yolo["yolo-edge<br/>DeepSparse + YOLOv8 ONNX<br/>classes: car, truck"]
-    sqlite["SQLite outbox<br/>events, ACKs, config"]
-    hls["MJPEG default<br/>HLS optional"]
+  subgraph EDGE[Jetson Simulation]
+    video[Video Source]
+    yolo[yolo-edge DeepSparse YOLOv8]
+    sqlite[SQLite Outbox]
+    stream[MJPEG Default and HLS Optional]
   end
 
-  subgraph ingest["Cloud ingestion"]
-    mqtt["Mosquitto MQTT<br/>edge events, health, telemetry"]
-    bridge["mqtt-bridge<br/>schema and class validation"]
-    nats["NATS JetStream<br/>durable queue and backlog"]
-    worker["consumer-worker<br/>durable consumers"]
+  subgraph INGEST[Cloud Ingestion]
+    mqtt[Mosquitto MQTT]
+    bridge[mqtt-bridge Validation]
+    nats[NATS JetStream Queue]
+    worker[consumer-worker]
   end
 
-  subgraph storage["Persistence"]
-    pg["Postgres<br/>event, health, telemetry metadata"]
-    upload["upload-api"]
-    minio["MinIO<br/>event snapshots"]
+  subgraph STORAGE[Persistence]
+    pg[Postgres Metadata]
+    upload[upload-api]
+    minio[MinIO Snapshots]
   end
 
-  subgraph observe["Observability"]
-    api["dashboard-api<br/>/events /health /metrics"]
-    prom["Prometheus<br/>/metrics/prometheus"]
-    graf["Grafana<br/>provisioned dashboard"]
+  subgraph OBSERVE[Observability]
+    api[dashboard-api]
+    prom[Prometheus]
+    graf[Grafana]
   end
 
   video --> yolo
   yolo --> sqlite
-  yolo --> hls
-  yolo -- event snapshots --> upload --> minio
-  yolo -- events, health, telemetry --> mqtt --> bridge --> nats --> worker --> pg
-  worker -- ACKs --> mqtt --> yolo
+  yolo --> stream
+  yolo -->|snapshots| upload
+  upload --> minio
+  yolo -->|events health telemetry| mqtt
+  mqtt --> bridge
+  bridge --> nats
+  nats --> worker
+  worker --> pg
+  worker -->|ACKs| mqtt
+  mqtt --> yolo
   pg --> api
-  api --> prom --> graf
-  browser --> caddy --> ui
-  ui -- JSON/SSE --> api
-  ui -- snapshots --> upload
-  ui -- video stream --> yolo
+  api --> prom
+  prom --> graf
+  browser --> caddy
+  caddy --> ui
+  ui -->|JSON and SSE| api
+  ui -->|snapshot reads| upload
+  ui -->|video stream| yolo
 ```
 
 ![Factory Vision system architecture](arch/f254e5ab-22a6-44dc-b579-299910177280.png)
@@ -404,5 +412,4 @@ This system implements a complete local edge-to-cloud architecture: two event ty
 
 The only domain-specific adaptation is the anomaly class source. `car` and `truck` are used as anomaly stand-ins instead of textile defect classes, while the core system remains ready for a textile model and dataset swap.
 #
-#   s t r e a m - a r c h i t e c t u r e - a n o m a l y  
- 
+#
